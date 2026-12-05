@@ -27,8 +27,10 @@ class Flash:
     def __init__(self, size):
         self.m = bytearray(b"\xff" * size)
         self.cut_after = None  # power cut: only this many bytes of the next write land, then raise
+        self.reads = 0  # read operations (each one stops the flash cache on the chip)
 
     def read(self, a, n):
+        self.reads += 1
         return bytes(self.m[a:a + n])
 
     def write(self, a, data):
@@ -54,7 +56,20 @@ class PowerCut(Exception):
     pass
 
 
+class SectorCache:
+    """One sector in RAM, shared by all rings (flog::SectorCache). Lost on reboot like RAM."""
+    f = None
+    sector = None
+    data = None
+
+
+def cache_reset():
+    SectorCache.f = SectorCache.sector = SectorCache.data = None
+
+
 class Ring:
+    cached = True  # False: one flash read per slot, as up to fw 1.3.1
+
     def begin(self, f, first, sectors, kind):
         self.f, self.first, self.sectors, self.kind = f, first, sectors, kind
         self.count = 0
@@ -63,10 +78,13 @@ class Ring:
         self.dropped = 0
         newest = -1
         self.seq = 0
+        valid = [False] * sectors
         for s in range(sectors):
             q = self.header_seq(s)
-            if q is not None and q >= self.seq:
-                self.seq, newest = q, s
+            if q is not None:
+                valid[s] = True
+                if q >= self.seq:
+                    self.seq, newest = q, s
         if newest < 0:
             return
         self.head = newest * ITEMS + ITEMS
@@ -79,7 +97,7 @@ class Ring:
         found = False
         for k in range(1, sectors + 1):
             s = (newest + k) % sectors
-            if self.header_seq(s) is None:
+            if not valid[s]:
                 continue
             for i in range(ITEMS):
                 x = s * ITEMS + i
@@ -112,15 +130,37 @@ class Ring:
             return None
         return seq
 
+    def slot(self, x):
+        if not Ring.cached:
+            return self.f.read(self.addr(x), SLOT)
+        s = self.first + x // ITEMS
+        c = SectorCache
+        if c.data is None or c.f is not self.f or c.sector != s:
+            c.data = bytearray(self.f.read(s * SECTOR, SECTOR))
+            c.f, c.sector = self.f, s
+        o = (x % ITEMS + 1) * SLOT
+        return bytes(c.data[o:o + SLOT])
+
+    def cache_written(self, a, d):
+        c = SectorCache
+        if c.data is None or c.f is not self.f or c.sector != a // SECTOR:
+            return
+        o = a % SECTOR
+        for i, v in enumerate(d):
+            c.data[o + i] &= v
+
+    def cache_drop(self):
+        SectorCache.data = None
+
     def erased(self, x):
-        return self.f.read(self.addr(x), SLOT) == b"\xff" * SLOT
+        return self.slot(x) == b"\xff" * SLOT
 
     def stored(self, x):
-        b = self.f.read(self.addr(x), SLOT)
+        b = self.slot(x)
         return b[30] == ST_STORED and b[31] == crc8(b[:PAYLOAD])
 
     def read_payload(self, x):
-        b = self.f.read(self.addr(x), SLOT)
+        b = self.slot(x)
         return b[:PAYLOAD] if b[31] == crc8(b[:PAYLOAD]) else None
 
     def push(self, payload):
@@ -134,10 +174,12 @@ class Ring:
                 self.head_open = False
             self.f.write(self.addr(x), buf)
             if self.f.read(self.addr(x), SLOT) == buf:
+                self.cache_written(self.addr(x), buf)
                 if self.count == 0:
                     self.tail = x
                 self.count += 1
                 return True
+            self.cache_drop()
             self.f.write(self.addr(x) + 30, bytes([ST_BAD]))
         return False
 
@@ -178,6 +220,7 @@ class Ring:
 
     def mark_sent(self, x):
         self.f.write(self.addr(x) + 30, bytes([ST_SENT]))
+        self.cache_written(self.addr(x) + 30, bytes([ST_SENT]))
         if self.count > 0:
             self.count -= 1
 
@@ -198,6 +241,7 @@ class Ring:
             if self.tail // ITEMS == s:
                 self.tail = ((s + 1) % self.sectors) * ITEMS
                 self.advance_tail()
+        self.cache_drop()
         self.f.erase((self.first + s) * SECTOR, SECTOR)
         self.seq += 1
         h = struct.pack("<III", MAGIC, self.kind, self.seq)
@@ -221,9 +265,10 @@ def ident(p):
 def on_flash(r):
     """Ids of every stored item, by scanning all slots (independent of the ring's own state)."""
     ids = []
-    for x in range(r.cap()):
-        if r.header_seq(x // ITEMS) is not None and r.stored(x):
-            ids.append(ident(r.read_payload(x)))
+    for x in range(r.cap()):  # straight from flash, not through the ring's sector copy
+        b = bytes(r.f.m[r.addr(x):r.addr(x) + SLOT])
+        if r.header_seq(x // ITEMS) is not None and b[30] == ST_STORED and b[31] == crc8(b[:PAYLOAD]):
+            ids.append(ident(b[:PAYLOAD]))
     return sorted(ids)
 
 
@@ -241,6 +286,7 @@ def check(r, model, where):
 
 
 def reboot(f, sectors):
+    cache_reset()  # RAM is lost
     r = Ring()
     r.begin(f, 0, sectors, 1)
     return r
@@ -309,10 +355,32 @@ def run(seed, sectors, steps, cuts):
     return nxt
 
 
+def boot_reads(sectors_written, sectors):
+    """Flash read operations of one boot with sectors_written full sectors of readings (none uploaded)."""
+    f = Flash(sectors * SECTOR)
+    r = reboot(f, sectors)
+    for i in range(sectors_written * ITEMS):
+        r.push(item(i + 1))
+    r = reboot(f, sectors)  # the boot being measured
+    f.reads = 0
+    r = reboot(f, sectors)
+    assert r.count == sectors_written * ITEMS, r.count
+    return f.reads
+
+
 if __name__ == "__main__":
-    total = 0
-    for seed in range(40):
-        sectors = [2, 3, 5, 8][seed % 4]
-        total += run(seed, sectors, 1500, cuts=seed % 2 == 1)
-        print(f"  run {seed} ({sectors} sectors) ok", flush=True)
-    print(f"ok: 40 runs, {total} pushes, rings of 2..16 sectors, wrap-around, reboots, power cuts, foreign data")
+    runs = int(sys.argv[1]) if len(sys.argv) > 1 else 40
+    for cached in (True, False):
+        Ring.cached = cached
+        mode = "sector reads (fix)" if cached else "slot reads (1.3.1)"
+        total = 0
+        for seed in range(runs):
+            sectors = [2, 3, 5, 8][seed % 4]
+            total += run(seed, sectors, 1500, cuts=seed % 2 == 1)
+            print(f"  [{mode}] run {seed} ({sectors} sectors) ok", flush=True)
+        print(f"ok [{mode}]: {runs} runs, {total} pushes, wrap-around, reboots, power cuts, foreign data", flush=True)
+    # Boot cost with one week of BMS readings (~160 sectors at 30 s) in a ring the size of the BMS ring
+    for cached in (True, False):
+        Ring.cached = cached
+        mode = "sector reads (fix)" if cached else "slot reads (1.3.1)"
+        print(f"boot, 160 full sectors in a 1643-sector ring, {mode}: {boot_reads(160, 1643)} flash reads", flush=True)

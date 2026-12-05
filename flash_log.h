@@ -9,13 +9,20 @@
 // one erase (~40 ms) per 127 items, i.e. about once an hour for 30 s readings. A write cut by power loss
 // fails its CRC and is skipped.
 //
+// Slots are read through a one-sector RAM copy (SectorCache): one 4 KB flash read covers 127 items. Reading
+// each 32-byte slot on its own (up to 1.3.1) made the boot-time count take one flash operation per slot; with a
+// week of readings in the partition that ran past the 5 s task watchdog in setup() and the board boot-looped.
+// Long walks also reset the task watchdog every few sectors.
+//
 // All calls come from ESPHome's main loop.
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 #include "esp_log.h"
 #include "esp_partition.h"
+#include "esp_task_wdt.h"
 
 namespace flog {
 
@@ -35,6 +42,17 @@ inline uint8_t crc8(const uint8_t *p, size_t n) {
   }
   return c;
 }
+
+// One sector of the partition held in RAM, shared by all rings (main loop only). Writes through a Ring patch
+// it the way flash does (a write only clears bits); an erase or a failed write drops it.
+struct SectorCache {
+  const esp_partition_t *part = nullptr;
+  uint32_t sector = 0;  // sector number within the partition
+  bool valid = false;
+  uint32_t loads = 0;   // sectors read, for the watchdog reset
+  uint8_t data[SECTOR];
+};
+static SectorCache sector_cache;
 
 struct __attribute__((packed)) Header {
   uint32_t magic;
@@ -57,15 +75,21 @@ class Ring {
     head_ = tail_ = 0;
     head_open_ = false;
     if (!ok_) return;
-    // Newest sector: the valid header with the highest sequence number
+    // Newest sector: the valid header with the highest sequence number. Which sectors are valid is kept for the
+    // walk below, so each header is read once per boot.
+    std::vector<bool> valid(sectors_, false);
     int32_t newest = -1;
     seq_ = 0;
     for (uint32_t s = 0; s < sectors_; s++) {
       uint32_t q;
-      if (header_seq(s, &q) && q >= seq_) {
-        seq_ = q;
-        newest = (int32_t) s;
+      if (header_seq(s, &q)) {
+        valid[s] = true;
+        if (q >= seq_) {
+          seq_ = q;
+          newest = (int32_t) s;
+        }
       }
+      if (s % 256 == 255) esp_task_wdt_reset();
     }
     if (newest < 0) return;  // empty or foreign data: start at sector 0 (erased on the first write)
     // Head (next write): the first fully erased slot of the newest sector, else the start of the next sector.
@@ -84,7 +108,7 @@ class Ring {
     bool found = false;
     for (uint32_t k = 1; k <= sectors_; k++) {
       const uint32_t s = ((uint32_t) newest + k) % sectors_;
-      if (!valid_sector(s)) continue;
+      if (!valid[s]) continue;
       for (uint32_t i = 0; i < ITEMS; i++) {
         const uint32_t x = s * ITEMS + i;
         if (s == (uint32_t) newest && head_open_ && x >= head_) break;
@@ -118,10 +142,12 @@ class Ring {
       uint8_t back[SLOT];
       if (esp_partition_write(part_, addr(x), buf, SLOT) == ESP_OK &&
           esp_partition_read(part_, addr(x), back, SLOT) == ESP_OK && memcmp(buf, back, SLOT) == 0) {
+        cache_written(addr(x), buf, SLOT);
         if (count_ == 0) tail_ = x;
         count_++;
         return true;
       }
+      cache_drop();  // flash holds an unknown mix: read it again when needed
       const uint8_t bad = ST_BAD;
       esp_partition_write(part_, addr(x) + 30, &bad, 1);
     }
@@ -202,29 +228,57 @@ class Ring {
     return header_seq(s, &q);
   }
 
+  // The 32 bytes of item x from the sector copy in RAM (one 4 KB read when x is in another sector), nullptr on a
+  // read error
+  const uint8_t *slot(uint32_t x) const {
+    SectorCache &c = sector_cache;
+    const uint32_t s = first_ + x / ITEMS;
+    if (!c.valid || c.part != part_ || c.sector != s) {
+      c.valid = false;
+      if (esp_partition_read(part_, (size_t) s * SECTOR, c.data, SECTOR) != ESP_OK) return nullptr;
+      c.part = part_;
+      c.sector = s;
+      c.valid = true;
+      if (++c.loads % 16 == 0) esp_task_wdt_reset();  // long walks (boot count, tail search) stay under the watchdog
+    }
+    return c.data + (x % ITEMS + 1) * SLOT;
+  }
+  // Keep the sector copy equal to flash after a write of n bytes at partition address a
+  void cache_written(size_t a, const uint8_t *d, size_t n) const {
+    SectorCache &c = sector_cache;
+    if (!c.valid || c.part != part_ || c.sector != a / SECTOR) return;
+    uint8_t *p = c.data + a % SECTOR;
+    for (size_t i = 0; i < n; i++) p[i] &= d[i];
+  }
+  void cache_drop() const { sector_cache.valid = false; }
+
   bool erased(uint32_t x) const {
-    uint8_t buf[SLOT];
-    if (esp_partition_read(part_, addr(x), buf, SLOT) != ESP_OK) return false;
+    const uint8_t *b = slot(x);
+    if (b == nullptr) return false;
     for (uint32_t i = 0; i < SLOT; i++) {
-      if (buf[i] != 0xFF) return false;
+      if (b[i] != 0xFF) return false;
     }
     return true;
   }
   bool read_payload(uint32_t x, uint8_t *payload) const {
-    uint8_t buf[SLOT];
-    if (esp_partition_read(part_, addr(x), buf, SLOT) != ESP_OK || buf[31] != crc8(buf, PAYLOAD)) return false;
-    memcpy(payload, buf, PAYLOAD);
+    const uint8_t *b = slot(x);
+    if (b == nullptr || b[31] != crc8(b, PAYLOAD)) return false;
+    memcpy(payload, b, PAYLOAD);
     return true;
   }
   bool stored(uint32_t x) const {
-    uint8_t buf[SLOT];
-    if (esp_partition_read(part_, addr(x), buf, SLOT) != ESP_OK) return false;
-    return buf[30] == ST_STORED && buf[31] == crc8(buf, PAYLOAD);
+    const uint8_t *b = slot(x);
+    return b != nullptr && b[30] == ST_STORED && b[31] == crc8(b, PAYLOAD);
   }
 
   void mark_sent(uint32_t x) {
     const uint8_t st = ST_SENT;
-    if (esp_partition_write(part_, addr(x) + 30, &st, 1) == ESP_OK && count_ > 0) count_--;
+    if (esp_partition_write(part_, addr(x) + 30, &st, 1) == ESP_OK) {
+      cache_written(addr(x) + 30, &st, 1);
+      if (count_ > 0) count_--;
+    } else {
+      cache_drop();
+    }
   }
 
   void advance_tail() {
@@ -249,6 +303,7 @@ class Ring {
         advance_tail();
       }
     }
+    cache_drop();
     if (esp_partition_erase_range(part_, (size_t) (first_ + s) * SECTOR, SECTOR) != ESP_OK) return false;
     Header h;
     memset(&h, 0xFF, sizeof(h));
