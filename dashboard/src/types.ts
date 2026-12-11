@@ -155,7 +155,7 @@ export interface Control {
   ota?: string; // version to install (one attempt; the board removes it when done)
   ota_host?: string; // OTA base URL under an allowed domain (fw 1.2.28+), kept
   check_s?: number; // control read interval in seconds, 30..3600 (fw 1.2.28+), kept
-  keepalive?: string | boolean; // "keep" (or true) = one kept connection to Firebase (fw 1.2.41+), kept
+  keepalive?: string | boolean; // "keep" (or true) = one kept connection to Firebase (fw 1.2.41+), kept; unset = on from fw 1.3.3
   restart?: string;
 }
 

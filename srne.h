@@ -54,7 +54,9 @@ static const Spec SPECS[JOB_COUNT] = {{0x0100, 11}, {0x0120, 3}, {0x010B, 16}, {
 static uint16_t today[16], totals[5], settings[13], ident[16];
 static bool have_today = false, have_totals = false, have_settings = false, have_ident = false;
 static bool info_dirty = false, info_in_flight = false;
-static uint32_t in_flight = 0;  // readings in the running upload
+// The running upload: the newest reading (its ts, 0 = none) and the n oldest. Newest first, so the dashboard
+// shows the controller as reporting while a backlog after an outage still uploads.
+static uint32_t fresh_ts = 0, old_n = 0;
 static uint32_t n_ok = 0, n_fail = 0, last_ok_ms = 0;
 
 static bool up_ = false, waiting_ = false;
@@ -121,6 +123,30 @@ inline void store() {
   uint8_t p[flog::PAYLOAD] = {};
   memcpy(p, &rec_, sizeof(rec_));
   flog::controller.push(p);
+}
+
+// The newest unsent reading; ts = 0 if none
+inline Record newest() {
+  uint8_t p[flog::PAYLOAD];
+  Record r{};
+  if (flog::controller.peek_newest(p)) memcpy(&r, p, sizeof(r));
+  return r;
+}
+
+// Choose the readings for the next upload: the newest, then up to max_n - 1 of the oldest. The caller sends
+// newest() (if fresh_ts != 0) and peek(0 .. old_n - 1).
+inline void pick(uint32_t max_n) {
+  const uint32_t size = flog::controller.size();
+  fresh_ts = size > 0 && max_n > 0 ? newest().ts : 0;
+  old_n = fresh_ts != 0 ? std::min(max_n - 1, size - 1) : std::min(max_n, size);
+}
+
+// The upload went through (or was dropped): mark what it carried as sent. The newest only if it is still the
+// newest: a reading stored while the request ran is newer and was not in it.
+inline void discard_sent() {
+  if (fresh_ts != 0 && newest().ts == fresh_ts) flog::controller.discard_newest();
+  flog::controller.discard(old_n);
+  fresh_ts = old_n = 0;
 }
 
 inline void on_reply(bool ok) {

@@ -62,7 +62,21 @@ function Cable({ wire, live, watts, kind }: { wire: Wire; live: boolean; watts: 
 }
 
 /** Charger → battery → loads, drawn like an inverter app: the live cable streams in the direction the energy moves. */
-export function PowerFlow({ r, info, bmsOnline, ctrl, today }: { r: Reading; info?: Info | null; bmsOnline: boolean; ctrl: Ctrl | null; today: CtrlFlow | null }) {
+export function PowerFlow({
+  r,
+  info,
+  bmsOnline,
+  ctrl,
+  today,
+  catchingUp = 0,
+}: {
+  r: Reading;
+  info?: Info | null;
+  bmsOnline: boolean;
+  ctrl: Ctrl | null;
+  today: CtrlFlow | null;
+  catchingUp?: number; // controller readings still queued on the board while ctrl is null
+}) {
   const p = powerW(r);
   const i = r.current ?? 0;
   const charging = p > 2, using = p < -2;
@@ -79,7 +93,9 @@ export function PowerFlow({ r, info, bmsOnline, ctrl, today }: { r: Reading; inf
   const stageNo = (ctrl?.status ?? 0) & 255;
   const stage = stageNo === 2 ? "MPPT" : stageNo === 0 ? "Standby" : `Stage ${stageNo}`;
   const words = !ctrl
-    ? "Controller not reporting · battery net only"
+    ? catchingUp
+      ? `Controller catching up · ${catchingUp} readings queued`
+      : "Controller not reporting · battery net only"
     : solarOn && loadOn
       ? using
         ? "Solar and battery are running the load"
@@ -102,7 +118,7 @@ export function PowerFlow({ r, info, bmsOnline, ctrl, today }: { r: Reading; inf
       up: "-100%",
       label: "Controller",
       value: ctrl ? stage : "–",
-      sub: ctrl ? (ctrl.faults ? "fault reported" : `${(ctrl.charge_a * ctrl.batt_v).toFixed(0)} W out`) : "not reporting",
+      sub: ctrl ? (ctrl.faults ? "fault reported" : `${(ctrl.charge_a * ctrl.batt_v).toFixed(0)} W out`) : catchingUp ? "catching up" : "not reporting",
       tone: ctrl?.faults ? "use" : "",
     },
     { x: 590, y: 215, label: "Battery", value: `${soc}%`, sub: `${fmtWh(storedWh)} stored`, tone: `soc-${level}` },
@@ -196,7 +212,7 @@ export function PowerFlow({ r, info, bmsOnline, ctrl, today }: { r: Reading; inf
               <rect key={x} x={x - 4} y="134" width="8" height="12" rx="2" className="ctrl-term" />
             ))}
             <circle cx="337.5" cy="151" r="3" className={`hub-led ${ctrl ? "on" : ""}`}>
-              <title>{ctrl ? "Controller connected" : "Controller not reporting"}</title>
+              <title>{ctrl ? "Controller connected" : catchingUp ? "Controller catching up" : "Controller not reporting"}</title>
             </circle>
           </g>
 

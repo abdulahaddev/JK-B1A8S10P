@@ -189,7 +189,11 @@ function ControlModal({ d, onClose }: { d: Device | null | undefined; onClose: (
   const fw128 = d?.control_s !== undefined; // 1.2.28+ reports its control interval
   const interval = d?.control_s ?? control?.check_s ?? 300;
   const chosen = intervalSel ?? control?.check_s ?? 300;
-  const keepWanted = control?.keepalive === true || control?.keepalive === "keep" || control?.keepalive === "true";
+  // Unset: the firmware's own default (on since 1.3.3, off before), so never shown as a pending change
+  const keepWanted =
+    control?.keepalive === undefined || control?.keepalive === null
+      ? !!d?.net_keepalive
+      : control.keepalive === true || control.keepalive === "keep" || control.keepalive === "true";
 
   // Host: the one in control, else the dev server's default (ota_base_url)
   const hostSet = useRef(false);

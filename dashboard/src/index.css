@@ -508,3 +508,15 @@ tbody tr:last-child td { border-bottom: 0; }
 @media (max-width: 620px) {
   .gauges { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* Test builds: the dashboard reads a test path (VITE_DB_ROOT) */
+.test-badge {
+  margin-left: 10px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  vertical-align: middle;
+  color: #fff;
+  background: #c2410c;
+}

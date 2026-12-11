@@ -16,6 +16,9 @@ Commands:
     exit                close
 
 The board reads control every 5 minutes, so a change takes effect at its next check.
+
+For a test build of the board (esphome -s db_root /test ...), set JK_DB_ROOT=test: every path is then read
+and written under test/.
 """
 
 import base64
@@ -74,10 +77,12 @@ def read_secrets():
 
 
 SECRETS_DATA = read_secrets()
+DB_ROOT = os.environ.get("JK_DB_ROOT", "").strip("/")  # test builds: "test"
 
 
 def firebase(method, path, value=None, query=""):
-    url = f"{SECRETS_DATA['firebase_db_url']}/{path}.json?auth={SECRETS_DATA['firebase_auth']}{query}"
+    full = f"{DB_ROOT}/{path}" if DB_ROOT else path
+    url = f"{SECRETS_DATA['firebase_db_url']}/{full}.json?auth={SECRETS_DATA['firebase_auth']}{query}"
     data = None if value is None else json.dumps(value).encode()
     req = urllib.request.Request(url, data=data, method=method, headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=20) as resp:
@@ -245,7 +250,8 @@ COMMANDS = {
 
 
 def main():
-    print(bold("JK-BMS control") + dim(f"  ({SECRETS_DATA.get('firebase_db_url', '?')})"))
+    print(bold("JK-BMS control") + dim(f"  ({SECRETS_DATA.get('firebase_db_url', '?')})")
+          + (warn(f"  test data under /{DB_ROOT}") if DB_ROOT else ""))
     print(dim("type 'help' for commands, 'exit' to close"))
     cmd_status([])
     while True:

@@ -96,6 +96,22 @@ only once the board reports the BMS connected and no install in progress.
 Notes on reading the SHINER2430 over RS485, its manual and the planned firmware design are in
 [docs/srne-shiner](docs/srne-shiner/README.md). A standalone reader is in `tools/srne_reader`.
 
+## Test builds
+
+A test build makes up BMS and controller readings (`test_source.h`) and reads and writes Firebase under
+`test/`, so a board on the desk can be tested without touching the real data. Never install one at the site.
+
+```powershell
+esphome -s fw_version 1.3.3-test -s db_root /test -s test_mode 1 run my-jk-bms-firebase.yaml
+```
+
+In Git Bash, put `MSYS_NO_PATHCONV=1` in front, or `/test` becomes a Windows path. `tools/control.py` with
+`JK_DB_ROOT=test` and the dashboard with `VITE_DB_ROOT=test` show the test data.
+
+Before going back to a release, drain the queue: unsent made-up readings stay in flash, and a release would
+upload them to the real data. Install a build with `-s db_root /test` but without `test_mode`, wait until
+`test/device` shows `buffered`, `ctrl_queued` and `events_queued` at 0, then install the release.
+
 ## Logs
 
 `logs/` holds serial logs from test runs. They include the BMS passcodes printed in the device

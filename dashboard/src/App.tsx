@@ -9,7 +9,7 @@ import { Overview } from "./components/Overview";
 import { RemoteControl } from "./components/RemoteControl";
 import { Ago, StatusPill } from "./components/ui";
 import { useControlWatcher } from "./controlLog";
-import { useControl, useCtrlReadings, useDevice, useInfo, useLatestReading, useReadings } from "./data";
+import { DB_ROOT, useControl, useCtrlReadings, useDevice, useInfo, useLatestReading, useReadings } from "./data";
 import { useTheme, type Tokens } from "./theme";
 import type { Reading } from "./types";
 
@@ -209,7 +209,14 @@ export default function App() {
       <main className="main">
         <header className="topbar">
           <div>
-            <h1>{current.label}</h1>
+            <h1>
+              {current.label}
+              {DB_ROOT && (
+                <span className="test-badge" title={`Reading and writing under /${DB_ROOT} in Firebase (VITE_DB_ROOT)`}>
+                  test data · /{DB_ROOT}
+                </span>
+              )}
+            </h1>
             <p className="sub">
               {current.sub}
               {latest && (

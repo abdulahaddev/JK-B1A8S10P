@@ -88,6 +88,6 @@ export function useControlWatcher(d: Device | null | undefined, c: Control | nul
     if (c?.ota !== p?.ota) c?.ota ? log("info", `control/ota = "${c.ota}" from ${c.ota_host ?? "(no host)"}`) : cleared("ota");
     if (c?.restart !== p?.restart) c?.restart ? log("info", "control/restart set") : cleared("restart");
     if (c?.check_s !== p?.check_s) log("info", c?.check_s ? `Control read interval set to ${c.check_s} s` : "Control read interval back to the default (300 s)");
-    if (c?.keepalive !== p?.keepalive) log("info", `control/keepalive = "${c?.keepalive ?? "(none: off)"}"`);
+    if (c?.keepalive !== p?.keepalive) log("info", `control/keepalive = "${c?.keepalive ?? "(none: firmware default)"}"`);
   }, [c]);
 }

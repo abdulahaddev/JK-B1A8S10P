@@ -1,6 +1,11 @@
 substitutions:
   name: jk-bms
-  fw_version: "1.3.2"         # Bump for every OTA release; the OTA file is jk-bms-<fw_version>.ota.bin
+  fw_version: "1.3.3"         # Bump for every OTA release; the OTA file is jk-bms-<fw_version>.ota.bin
+  # Test builds for the desk (README "Test builds"), never for the site:
+  #   esphome -s fw_version 1.3.3-test -s db_root /test -s test_mode 1 run my-jk-bms-firebase.yaml
+  db_root: ""                 # Firebase path the board reads and writes under ("" = the database root)
+  test_mode: "0"              # 1 = made-up BMS and controller readings (test_source.h), no BMS watchdog
+  test_sample_ms: "3000"      # test_mode: one made-up BMS and controller reading this often
   device_description: "Monitor JK-B1A8S10P via BLE with Firebase upload"
   protocol_version: JK02_32S
   bms_mac_address: "a4:c1:38:0b:82:42"
@@ -92,6 +97,7 @@ esphome:
     - radio_sleep.h
     - net_worker.h
     - srne.h
+    - test_source.h
     - ota_control.h
     - <esphome/components/esp32/crash_handler.h>
   # Remember that the run ended through ESPHome (OTA reboot, safe_reboot) for the boots/ history
@@ -490,10 +496,10 @@ globals:
     type: bool
     restore_value: no
     initial_value: 'false'
-  - id: net_keep          # control/keepalive: one kept connection to Firebase (net_worker.h); off by default
+  - id: net_keep          # control/keepalive: one kept connection to Firebase (net_worker.h); on by default (1.3.3)
     type: bool
     restore_value: yes
-    initial_value: 'false'
+    initial_value: 'true'
   - id: net_ok_ms         # last successful upload or control read, 0 = none since boot (connected-but-failing watchdog)
     type: uint32_t
     restore_value: no
@@ -646,6 +652,15 @@ interval:
             default: break;  // JOB_STATUS: nothing to do with the answer
           }
 
+  # Test builds only (test_mode): a made-up BMS and controller reading every test_sample_ms (test_source.h)
+  - interval: ${test_sample_ms}ms
+    then:
+      - lambda: |-
+          if (!${test_mode}) return;
+          if (!test_source::tick()) return;
+          id(sample_seq)++;
+          id(last_sample_ms) = millis();
+
   # Store one reading every sample_interval, and notice changes in the slow-moving info values
   - interval: ${sample_interval}
     then:
@@ -707,8 +722,8 @@ interval:
   #   control/ota        version to install from control/ota_host, one attempt per signal
   #   control/ota_host   OTA base URL under an allowed domain (ota_control.h); a setting, kept
   #   control/check_s    read interval in seconds; a setting, kept
-  #   control/keepalive  "keep" (or true) = one connection kept open for all requests; anything else = a new
-  #                      connection per request (as before 1.2.39); a setting, kept
+  #   control/keepalive  unset, "keep" or true = one connection kept open for all requests (the default since
+  #                      1.3.3); anything else ("off") = a new connection per request; a setting, kept
   - interval: 10s
     then:
       - if:
@@ -736,7 +751,7 @@ interval:
                 // In the background (net_worker.h); the result is handled by net_control_done
                 net::Request r;
                 r.job = net::JOB_CONTROL;
-                r.url = "${firebase_db_url}/control.json?auth=${firebase_auth}";
+                r.url = "${firebase_db_url}${db_root}/control.json?auth=${firebase_auth}";
                 r.headers = {{"X-Firebase-ETag", "true"}};
                 r.collect = {"etag"};
                 r.max_body = 512;
@@ -836,7 +851,8 @@ interval:
               // Silence on a connected link counts from the later of the last frame and the connect
               const uint32_t heard_ms = std::max(id(ble_rx_ms), id(ble_connect_ms));
               const bool stale = id(client0)->connected() && heard_ms != 0 && now - heard_ms >= ${ble_stale_ms};
-              const bool ble_ok = id(ble_rx_ms) != 0 && now - id(ble_rx_ms) < ${ble_watchdog_ms} && !stale;
+              const bool ble_test = ${test_mode};  // test build on the desk: no BMS, no BMS watchdog
+              const bool ble_ok = ble_test || (id(ble_rx_ms) != 0 && now - id(ble_rx_ms) < ${ble_watchdog_ms} && !stale);
               // Joined but nothing gets through (27 Oct: router dropping the board, reason 7/34): counts from the
               // later of the last successful upload / control read and the current WiFi join
               static bool was_up = false;
@@ -855,14 +871,14 @@ interval:
               const uint32_t wifi_down = id(wifi_stuck_ms) == 0 ? 0 : now - id(wifi_stuck_ms);
               // A long blocking request can overflow the BLE event queue and lose the disconnect event:
               // the client then stays "connected" with a dead link and never reconnects
-              if (id(ble_connect_ms) == 0 && now >= ${ble_boot_ms} * mult) {
+              if (!ble_test && id(ble_connect_ms) == 0 && now >= ${ble_boot_ms} * mult) {
                 ESP_LOGW("watchdog", "BMS not connected %u s after boot, radio reset %u", (unsigned) (now / 1000), (unsigned) resets + 1);
                 telemetry::set_restart_cause(telemetry::CAUSE_BLE_WATCHDOG);
-              } else if (stale) {
+              } else if (!ble_test && stale) {
                 ESP_LOGW("watchdog", "BMS link connected but silent for %u s, radio reset %u", (unsigned) ((now - heard_ms) / 1000),
                          (unsigned) resets + 1);
                 telemetry::set_restart_cause(telemetry::CAUSE_BLE_WATCHDOG);
-              } else if (ble_down >= ${ble_watchdog_ms} * mult) {
+              } else if (!ble_test && ble_down >= ${ble_watchdog_ms} * mult) {
                 ESP_LOGW("watchdog", "No BMS frame for %u s, radio reset %u", (unsigned) (ble_down / 1000), (unsigned) resets + 1);
                 telemetry::set_restart_cause(telemetry::CAUSE_BLE_WATCHDOG);
               } else if (wifi_down >= ${wifi_watchdog_ms} * mult) {
@@ -959,13 +975,20 @@ interval:
                 }
 
                 // controller/<ts>: [battery 0.1 V, charge 0.01 A, SOC %, controller degC, battery degC, load 0.1 V, 0.01 A, W,
-                // solar 0.1 V, 0.01 A, W, status, faults], integers as stored; up to 8 of the oldest unsent
-                srne::in_flight = std::min<uint32_t>(flog::controller.size(), 8);
-                for (uint32_t i = 0; i < srne::in_flight; i++) {
-                  uint8_t buf[flog::PAYLOAD];
-                  if (!flog::controller.peek(i, buf)) continue;
-                  srne::Record c;
-                  memcpy(&c, buf, sizeof(c));
+                // solar 0.1 V, 0.01 A, W, status, faults], integers as stored; up to 8: the newest unsent first (the
+                // dashboard's "now"), then the oldest backlog. A reading sent twice only overwrites its own key.
+                srne::pick(8);
+                const srne::Record ctrl_fresh = srne::fresh_ts != 0 ? srne::newest() : srne::Record{};
+                const uint32_t ctrl_first = srne::fresh_ts != 0 ? 1 : 0;
+                for (uint32_t i = 0; i < ctrl_first + srne::old_n; i++) {
+                  srne::Record c{};
+                  if (i < ctrl_first) {
+                    c = ctrl_fresh;
+                  } else {
+                    uint8_t buf[flog::PAYLOAD];
+                    if (!flog::controller.peek(i - ctrl_first, buf)) continue;
+                    memcpy(&c, buf, sizeof(c));
+                  }
                   if (c.ts == 0) continue;
                   JsonArray a = root[std::string("controller/") + std::to_string(c.ts)].to<JsonArray>();
                   a.add(c.batt_dv); a.add(c.charge_ca); a.add(c.soc); a.add(c.ctrl_temp); a.add(c.batt_temp);
@@ -1139,7 +1162,7 @@ interval:
                 net::Request r;
                 r.job = net::JOB_UPLOAD;
                 r.method = HTTP_METHOD_PATCH;
-                r.url = "${firebase_db_url}/.json?auth=${firebase_auth}";
+                r.url = "${firebase_db_url}${db_root}/.json?auth=${firebase_auth}";
                 r.headers = {{"Content-Type", "application/json"}};
                 serializeJson(doc, r.body);
                 doc.clear();
@@ -1215,7 +1238,7 @@ script:
           const bool ok = rsp.status >= 200 && rsp.status < 300;
           id(last_upload_ms) = millis();
           if (ok) {
-            flog::controller.discard(srne::in_flight);
+            srne::discard_sent();
             if (srne::info_in_flight) srne::info_dirty = false;
             id(uploaded_since_boot) = true;
             id(net_ok_ms) = millis();
@@ -1257,6 +1280,7 @@ script:
                        (unsigned) id(bad_requests));
               if (id(upload_fresh_ts) != 0) telemetry::discard_newest(id(upload_fresh_ts));
               telemetry::discard(id(upload_old_n));
+              srne::discard_sent();
               id(bad_requests) = 0;
             }
           }
@@ -1343,9 +1367,10 @@ script:
           if (s != id(control_s)) ESP_LOGI("control", "Read interval %u s", (unsigned) s);
           id(control_s) = s;
 
-          // Kept Firebase connection (net_worker.h): on with "keep" or true, else off
+          // Kept Firebase connection (net_worker.h): on when unset (default since 1.3.3), with "keep" or true;
+          // anything else ("off", false) turns it off
           JsonVariant ka = doc["keepalive"];
-          const bool keep = (ka.is<bool>() && ka.as<bool>()) ||
+          const bool keep = ka.isNull() || (ka.is<bool>() && ka.as<bool>()) ||
                             (ka.is<const char *>() && (!strcmp(ka.as<const char *>(), "keep") || !strcmp(ka.as<const char *>(), "true")));
           if (keep != id(net_keep)) {
             ESP_LOGI("control", "Kept connection %s", keep ? "on" : "off");
@@ -1474,7 +1499,7 @@ script:
             net::Request r;  // write control back without them, only if unchanged since the read
             r.job = net::JOB_PUT;
             r.method = HTTP_METHOD_PUT;
-            r.url = "${firebase_db_url}/control.json?auth=${firebase_auth}";
+            r.url = "${firebase_db_url}${db_root}/control.json?auth=${firebase_auth}";
             r.headers = {{"Content-Type", "application/json"}, {"if-match", id(control_etag)}};
             r.body = id(control_put_body);
             net::submit(std::move(r));
@@ -1573,7 +1598,7 @@ script:
           net::Request r;
           r.job = net::JOB_STATUS;
           r.method = HTTP_METHOD_PATCH;
-          r.url = "${firebase_db_url}/device.json?auth=${firebase_auth}";
+          r.url = "${firebase_db_url}${db_root}/device.json?auth=${firebase_auth}";
           r.headers = {{"Content-Type", "application/json"}};
           serializeJson(doc, r.body);
           net::submit(std::move(r));

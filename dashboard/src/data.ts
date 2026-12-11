@@ -24,10 +24,14 @@ const app = initializeApp({
 });
 const db = getDatabase(app);
 
+/** Path the board reads and writes under: "" = the database root, "test" for a test build (VITE_DB_ROOT). */
+export const DB_ROOT = String(import.meta.env.VITE_DB_ROOT ?? "").replace(/^\/+|\/+$/g, "");
+const dbRef = (path: string) => ref(db, DB_ROOT ? `${DB_ROOT}/${path}` : path);
+
 /** A live node: re-renders on every change Firebase pushes. */
 export function useNode<T>(path: string): T | null | undefined {
   const [value, setValue] = useState<T | null | undefined>(undefined);
-  useEffect(() => onValue(ref(db, path), (s) => setValue(s.val() as T | null)), [path]);
+  useEffect(() => onValue(dbRef(path), (s) => setValue(s.val() as T | null)), [path]);
   return value;
 }
 
@@ -47,7 +51,7 @@ function keyed<T>(obj: Record<string, Omit<T, "ts">> | null): (T & { ts: number 
 export function useLatest<T>(path: string, n: number): (T & { ts: number })[] {
   const [rows, setRows] = useState<(T & { ts: number })[]>([]);
   useEffect(
-    () => onValue(query(ref(db, path), orderByKey(), limitToLast(n)), (s) => setRows(keyed<T>(s.val()))),
+    () => onValue(query(dbRef(path), orderByKey(), limitToLast(n)), (s) => setRows(keyed<T>(s.val()))),
     [path, n],
   );
   return rows;
@@ -57,7 +61,7 @@ export function useLatest<T>(path: string, n: number): (T & { ts: number })[] {
 export function useLatestReading(): Reading | undefined {
   const [row, setRow] = useState<Reading | undefined>(undefined);
   useEffect(
-    () => onValue(query(ref(db, "telemetry"), orderByKey(), limitToLast(1)), (s) => setRow(readings(s.val())[0])),
+    () => onValue(query(dbRef("telemetry"), orderByKey(), limitToLast(1)), (s) => setRow(readings(s.val())[0])),
     [],
   );
   return row;
@@ -68,7 +72,7 @@ export function useLatestCtrl(): Ctrl | null | undefined {
   const [row, setRow] = useState<Ctrl | null | undefined>(undefined);
   useEffect(
     () =>
-      onValue(query(ref(db, "controller"), orderByKey(), limitToLast(1)), (s) => {
+      onValue(query(dbRef("controller"), orderByKey(), limitToLast(1)), (s) => {
         const e = Object.entries((s.val() ?? {}) as Record<string, unknown>)[0];
         setRow(e ? toCtrl(Number(e[0]), e[1]) : null);
       }),
@@ -86,7 +90,7 @@ export function useEvents(n = 300): BoardEvent[] | null {
   const [rows, setRows] = useState<BoardEvent[] | null>(null);
   useEffect(
     () =>
-      onValue(query(ref(db, "events"), orderByKey(), limitToLast(n)), (s) => {
+      onValue(query(dbRef("events"), orderByKey(), limitToLast(n)), (s) => {
         const v = (s.val() ?? {}) as Record<string, Omit<BoardEvent, "key" | "ts" | "boot" | "up">>;
         const out = Object.entries(v).map(([key, e]) => {
           const [ts, boot, up] = key.split("-").map(Number);
@@ -109,7 +113,7 @@ function fetchWindow<T>(path: string, parse: (v: Record<string, unknown> | null)
   const k = `${path}:${from}-${to}`;
   const hit = cache.get(k);
   if (hit && Date.now() - hit.at < 30_000) return hit.rows as Promise<T[]>;
-  const q = query(ref(db, path), orderByKey(), startAt(String(from)), endAt(String(to)));
+  const q = query(dbRef(path), orderByKey(), startAt(String(from)), endAt(String(to)));
   const rows = get(q).then((s) => parse(s.val()));
   rows.catch(() => cache.delete(k));
   cache.set(k, { at: Date.now(), rows });
@@ -124,7 +128,7 @@ export const fetchCtrl = (from: number, to: number) => fetchWindow("controller",
 
 /** Hourly cumulative charge counter (energy/<ts> = Ah). */
 export async function fetchEnergy(from: number): Promise<{ ts: number; ah: number }[]> {
-  const q = query(ref(db, "energy"), orderByKey(), startAt(String(from)));
+  const q = query(dbRef("energy"), orderByKey(), startAt(String(from)));
   const v = (await get(q)).val() as Record<string, number> | null;
   return v ? Object.entries(v).map(([k, ah]) => ({ ts: Number(k), ah })).sort((a, b) => a.ts - b.ts) : [];
 }
@@ -196,12 +200,12 @@ export function useShifted(from: number, to: number, shiftS: number) {
 // Remote control (same nodes as tools/control.py). 1.2.28+ boards remove handled commands themselves;
 // the clear functions stay for cancelling and for older boards.
 // The host goes in the same write, so a board never reads a version without its host.
-export const setOta = (version: string, host: string) => update(ref(db, "control"), { ota: version, ota_host: host });
-export const clearOta = () => remove(ref(db, "control/ota"));
-export const setCheckInterval = (seconds: number) => set(ref(db, "control/check_s"), seconds);
-export const setOtaHost = (host: string) => set(ref(db, "control/ota_host"), host);
+export const setOta = (version: string, host: string) => update(dbRef("control"), { ota: version, ota_host: host });
+export const clearOta = () => remove(dbRef("control/ota"));
+export const setCheckInterval = (seconds: number) => set(dbRef("control/check_s"), seconds);
+export const setOtaHost = (host: string) => set(dbRef("control/ota_host"), host);
 // Radio settings (fw 1.2.29+): written together, applied by the board at its next control read
-export const requestRestart = () => set(ref(db, "control/restart"), String(Math.floor(Date.now() / 1000)));
-export const clearRestart = () => remove(ref(db, "control/restart"));
+export const requestRestart = () => set(dbRef("control/restart"), String(Math.floor(Date.now() / 1000)));
+export const clearRestart = () => remove(dbRef("control/restart"));
 // One kept connection to Firebase (fw 1.2.41+): "keep" or "off", applied at the board's next control read
-export const setKeepalive = (on: boolean) => set(ref(db, "control/keepalive"), on ? "keep" : "off");
+export const setKeepalive = (on: boolean) => set(dbRef("control/keepalive"), on ? "keep" : "off");

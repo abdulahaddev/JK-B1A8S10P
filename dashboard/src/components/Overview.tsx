@@ -361,6 +361,10 @@ export function Overview({
   const [trend, setTrend] = useState<TrendId>("solar");
   const ctrlRow = useLatestCtrl();
   const ctrl = ctrlRow && clock - ctrlRow.ts < 180 ? ctrlRow : null;
+  // No recent controller reading, but the board is reporting and still has controller readings queued: a backlog
+  // after an outage is uploading (newest first since fw 1.3.3, so this is short)
+  const catchingUp = !ctrl && device && clock - (device.last_seen ?? 0) < 180 && (device.ctrl_queued ?? 0) > 0 ? device.ctrl_queued ?? 0 : 0;
+  const ctrlMissing = catchingUp ? `catching up · ${catchingUp} queued` : "controller not reporting";
   // midnight to midnight by the board's timestamps; the filter drops yesterday's rows for a while after midnight
   const ctrlDay = useMemo(() => (ctrlToday ? integrateCtrl(ctrlToday.filter((x) => x.ts >= todayStart())) : null), [ctrlToday]);
   const sparks = useMemo(() => {
@@ -401,14 +405,14 @@ export function Overview({
       <StatusStrip d={device} nowS={clock} />
 
       <div className="overview-top">
-        <PowerFlow r={r} info={info} bmsOnline={device?.ble_connected === 1} ctrl={ctrl} today={ctrlDay} />
+        <PowerFlow r={r} info={info} bmsOnline={device?.ble_connected === 1} ctrl={ctrl} today={ctrlDay} catchingUp={catchingUp} />
         <div className="kpis">
           <Kpi
             icon={Sun}
             label="Solar"
             value={ctrl ? String(ctrl.pv_w) : "–"}
             unit="W"
-            note={ctrl ? `${ctrl.pv_v.toFixed(1)} V · ${ctrl.pv_a.toFixed(1)} A` : "controller not reporting"}
+            note={ctrl ? `${ctrl.pv_v.toFixed(1)} V · ${ctrl.pv_a.toFixed(1)} A` : ctrlMissing}
             spark={sparks.solar}
             color={t.series[2]}
           />
@@ -417,7 +421,7 @@ export function Overview({
             label="Load"
             value={ctrl ? String(ctrl.load_w) : "–"}
             unit="W"
-            note={ctrl ? `${ctrl.load_a.toFixed(2)} A · output ${ctrl.status !== undefined && ctrl.status & 0x8000 ? "on" : "off"}` : "controller not reporting"}
+            note={ctrl ? `${ctrl.load_a.toFixed(2)} A · output ${ctrl.status !== undefined && ctrl.status & 0x8000 ? "on" : "off"}` : ctrlMissing}
             spark={sparks.load}
             color={t.series[1]}
           />
